@@ -59,6 +59,33 @@ class ZoneConfig:
     # 이대 서는 방향)에 따라 'i' 키로 토글해서 맞추면 된다.
     offset_direction: int = 1
 
+    # [추가] 좌/우 어느 쪽 랜드마크를 쓸지 정할 때, 반대쪽 점수가 이
+    # margin만큼 확실히 높아야만 전환한다(히스테리시스). 너무 작으면
+    # 스윙 중 미세한 점수 역전에도 존이 몸 반대편으로 순간이동한다.
+    side_hysteresis_margin: float = 0.15
+
+    # [추가] 이 프레임 수만큼 연속으로 거의 안 움직이면 그 위치에 존을
+    # 잠근다(lock). 실제 스트라이크 존은 타석에 설 때 정해지고 스윙
+    # 중엔 고정이어야 하므로, 일단 잠기면 스윙 중 재계산하지 않는다.
+    lock_after_stable_frames: int = 12
+
+    # [추가] 프레임 간 중심 이동량이 키(H) 대비 이 비율 이하면 '안정'으로
+    # 간주해 lock_after_stable_frames 카운트를 올린다.
+    lock_move_threshold_ratio: float = 0.04
+
+    # [추가] 잠긴 후, 새로 감지된 위치가 잠금 위치에서 키(H) 대비 이
+    # 비율보다 멀면 다른 사람(주로 포수)으로 보고 무시한다.
+    outlier_jump_ratio: float = 0.35
+
+    # [추가] 잠긴 상태에서 이 프레임 수만큼 연속으로 사람 자체가 안 잡히면
+    # 타자가 나간 것으로 보고 잠금을 해제한다.
+    unlock_after_miss_frames: int = 20
+
+    # [추가] 잠긴 상태에서 다른 위치(포수 등)가 이 프레임 수만큼 계속
+    # 잡히면, 타자가 자리를 옮긴 것으로 보고 잠금을 풀고 그 위치로
+    # 다시 추적을 시작한다.
+    unlock_after_outlier_frames: int = 45
+
 
 @dataclass
 class StrikeZone:
@@ -86,6 +113,42 @@ class StrikeZoneEstimator:
         self._smoothed_zone: Optional[StrikeZone] = None
         self.last_landmarks_px: Optional[dict] = None
 
+        # [추가] 잠금/히스테리시스 상태
+        self._locked: bool = False
+        self._lock_zone: Optional[StrikeZone] = None
+        self._lock_center: Optional[Tuple[float, float]] = None
+        self._stance_sign: Optional[int] = None
+        self._stable_count: int = 0
+        self._miss_streak: int = 0
+        self._outlier_streak: int = 0
+        self._prev_raw_center: Optional[Tuple[float, float]] = None
+
+    @property
+    def is_locked(self) -> bool:
+        return self._locked
+
+    def force_unlock(self):
+        """수동으로 잠금 해제 (타자 교체 시 디버그용, 'l' 키)."""
+        self._unlock()
+
+    def _unlock(self):
+        self._locked = False
+        self._lock_zone = None
+        self._lock_center = None
+        self._stance_sign = None
+        self._stable_count = 0
+        self._outlier_streak = 0
+        self._smoothed_zone = None
+        self._prev_raw_center = None
+
+    def _miss(self) -> None:
+        """이번 프레임에 유효한 타자를 못 찾았을 때 호출. miss가 오래
+        지속되면(=타자가 프레임을 벗어남) 잠금을 해제한다."""
+        self._miss_streak += 1
+        if self._locked and self._miss_streak > self.config.unlock_after_miss_frames:
+            self._unlock()
+        return None
+
     def _smooth(self, new_zone: StrikeZone) -> StrikeZone:
         """급격한 박스 흔들림 방지를 위한 지수 이동 평균(EMA) 스무딩."""
         if self._smoothed_zone is None:
@@ -110,7 +173,7 @@ class StrikeZoneEstimator:
         result = self.pose.process(rgb)
 
         if not result.pose_landmarks:
-            return None
+            return self._miss()
 
         lm = result.pose_landmarks.landmark
         L = self.mp_pose.PoseLandmark
@@ -133,10 +196,34 @@ class StrikeZoneEstimator:
         left_score = lm[L.LEFT_SHOULDER].visibility + lm[L.LEFT_HIP].visibility
         right_score = lm[L.RIGHT_SHOULDER].visibility + lm[L.RIGHT_HIP].visibility
 
-        if left_score >= right_score:
-            shoulder_idx, hip_idx, knee_idx, ankle_idx = L.LEFT_SHOULDER, L.LEFT_HIP, L.LEFT_KNEE, L.LEFT_ANKLE
+        # [수정] 매 프레임 단순히 점수 높은 쪽을 고르면, 스윙 중 반대쪽이
+        # 살짝만 더 잘 보여도 즉시 반대쪽 랜드마크로 튀어서 존이 "몸 뒤로
+        # 순간이동"하는 버그가 생긴다. 이미 잠긴 타자가 있으면 stance_sign을
+        # 그대로 유지하고, 안 잠겼을 때도 margin 이상 확실히 이길 때만
+        # side를 바꾼다(히스테리시스).
+        if self._locked and self._stance_sign is not None:
+            stance_sign = self._stance_sign
+            if stance_sign == 1:
+                shoulder_idx, hip_idx, knee_idx, ankle_idx = L.LEFT_SHOULDER, L.LEFT_HIP, L.LEFT_KNEE, L.LEFT_ANKLE
+            else:
+                shoulder_idx, hip_idx, knee_idx, ankle_idx = L.RIGHT_SHOULDER, L.RIGHT_HIP, L.RIGHT_KNEE, L.RIGHT_ANKLE
         else:
-            shoulder_idx, hip_idx, knee_idx, ankle_idx = L.RIGHT_SHOULDER, L.RIGHT_HIP, L.RIGHT_KNEE, L.RIGHT_ANKLE
+            prev_sign = self._stance_sign
+            margin = self.config.side_hysteresis_margin
+            if prev_sign == 1 and right_score < left_score + margin:
+                use_left = True
+            elif prev_sign == -1 and left_score < right_score + margin:
+                use_left = False
+            else:
+                use_left = left_score >= right_score
+
+            if use_left:
+                shoulder_idx, hip_idx, knee_idx, ankle_idx = L.LEFT_SHOULDER, L.LEFT_HIP, L.LEFT_KNEE, L.LEFT_ANKLE
+                stance_sign = 1
+            else:
+                shoulder_idx, hip_idx, knee_idx, ankle_idx = L.RIGHT_SHOULDER, L.RIGHT_HIP, L.RIGHT_KNEE, L.RIGHT_ANKLE
+                stance_sign = -1
+            self._stance_sign = stance_sign
 
         # 선택된 쪽(더 잘 보이는 쪽)의 어깨/골반 신뢰도만 체크한다.
         required_ok = (
@@ -144,7 +231,9 @@ class StrikeZoneEstimator:
             and lm[hip_idx].visibility >= min_visibility
         )
         if not required_ok:
-            return None
+            return self._miss()
+
+        self._miss_streak = 0
 
         # 어깨/골반 (양쪽 평균 대신, 더 잘 보이는 한쪽 좌표를 그대로 사용)
         shoulder_x = x_px(shoulder_idx)
@@ -169,7 +258,7 @@ class StrikeZoneEstimator:
             height_px = torso_length / self.config.height_fallback_scale
 
         if height_px <= 0:  # 이상치 방어
-            return None
+            return self._miss()
 
         # 상단(top): 어깨 높이에서 top_adjust_ratio만큼 미세 이동
         # [수정] 기존에는 어깨/골반 중간점(가슴/명치)을 상단으로 쓨는데,
@@ -182,13 +271,13 @@ class StrikeZoneEstimator:
         zone_bottom = hip_y
 
         if zone_top >= zone_bottom:  # 이상치 방어
-            return None
+            return self._miss()
 
         zone_w = height_px * self.config.width_ratio
         # [수정] 몸 중심에 그대로 겹치게 하지 않고, 실제 홈플레이트처럼
         # 몸통에서 body_offset_ratio*H 만큼 옷(지정된 방향)으로 떨어뜨린
         # 위치에 박스를 둔다. 상/하(top/bottom)는 가슴~무릎 그대로다.
-        zone_center_x = center_x + height_px * self.config.body_offset_ratio * self.config.offset_direction
+        zone_center_x = center_x + height_px * self.config.body_offset_ratio * self.config.offset_direction * stance_sign
         zone_center_y = (zone_top + zone_bottom) / 2
 
         left = int(zone_center_x - zone_w / 2)
@@ -210,7 +299,45 @@ class StrikeZoneEstimator:
             left=left,
             right=right,
         )
-        return self._smooth(raw_zone)
+        raw_center = (zone_center_x, zone_center_y)
+
+        # ---------------- 잠금(lock) / 아웃라이어 거부 ----------------
+        if self._locked and self._lock_zone is not None and self._lock_center is not None:
+            dist = ((raw_center[0] - self._lock_center[0]) ** 2
+                    + (raw_center[1] - self._lock_center[1]) ** 2) ** 0.5
+            if dist > self.config.outlier_jump_ratio * height_px:
+                # 잠긴 타자 위치와 너무 동떨어짐 -> 포수 등 다른 사람을
+                # 잘못 잡았을 가능성이 높다. 무시하고 잠긴 존을 유지한다.
+                self._outlier_streak += 1
+                if self._outlier_streak > self.config.unlock_after_outlier_frames:
+                    # 계속 다른 위치가 잡히면 타자가 자리를 옮긴 것으로
+                    # 보고 잠금을 풀고 이 위치로 새로 추적을 시작한다.
+                    self._unlock()
+                else:
+                    return self._lock_zone
+            else:
+                self._outlier_streak = 0
+                return self._lock_zone
+        else:
+            if self._prev_raw_center is not None:
+                move = ((raw_center[0] - self._prev_raw_center[0]) ** 2
+                        + (raw_center[1] - self._prev_raw_center[1]) ** 2) ** 0.5
+                if move <= self.config.lock_move_threshold_ratio * height_px:
+                    self._stable_count += 1
+                else:
+                    self._stable_count = 0
+            self._prev_raw_center = raw_center
+
+        smoothed = self._smooth(raw_zone)
+
+        if not self._locked and self._stable_count >= self.config.lock_after_stable_frames:
+            # 타자가 충분히 오래 안 움직였다 -> 이 위치에 존을 잠근다.
+            self._locked = True
+            self._lock_zone = smoothed
+            self._lock_center = raw_center
+            self._outlier_streak = 0
+
+        return smoothed
 
     def draw(self, frame_bgr, zone: StrikeZone, debug: bool = False, landmarks_px: Optional[dict] = None):
         cv2.rectangle(
@@ -288,10 +415,11 @@ def main():
                 )
 
             # 현재 비율 값 화면에 표시 (튜닝용)
+            lock_text = "LOCKED" if estimator.is_locked else "tracking..."
             info = (f"W:{config.width_ratio:.2f} KneeFallback:{config.knee_fallback_ratio:.2f} "
                     f"TopAdj:{config.top_adjust_ratio:.2f} Offset:{config.body_offset_ratio:.2f}"
-                    f"({'R' if config.offset_direction > 0 else 'L'})  "
-                    f"[r/f width][t/g knee-fallback][y/h top][u/j offset][i flip][space debug]")
+                    f"({'R' if config.offset_direction > 0 else 'L'})  [{lock_text}]  "
+                    f"[r/f width][t/g knee-fallback][y/h top][u/j offset][i flip][l unlock][space debug]")
             cv2.putText(frame, info, (20, 55), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (0, 255, 0), 1)
 
             # FPS 표시 (성능 확인용)
@@ -332,6 +460,8 @@ def main():
             # 떨어뜨리는 방향(왼쪽/오른쪽) 반전: i
             elif key == ord('i'):
                 config.offset_direction *= -1
+            elif key == ord('l'):
+                estimator.force_unlock()
             elif key == ord('p'):
                 print(f"width_ratio={config.width_ratio:.3f}, "
                       f"knee_fallback_ratio={config.knee_fallback_ratio:.3f}, "
