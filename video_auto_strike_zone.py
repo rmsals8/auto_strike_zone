@@ -65,9 +65,17 @@ class ZoneConfig:
     # 왜: 존 생성 직후엔 계속 타자를 따라가다가, 실제로 배트를 휘두르려고
     # 할 때만 그 순간의 존을 고정하고, 스윙이 끝나면 다시 타자를 따라가게
     # 만들기 위해서다.
-    # 예시: 키(height_px)가 400px인 사람 손목이 한 프레임에 24px
-    # 움직이면 24/400=0.06 이므로 기본값 0.05보다 커서 "빠르게 움직였다"
+    # 예시: 키(height_px)가 400px인 사람 손목이 한 프레임에 20px
+    # 움직이면 20/400=0.05 이므로 기본값 0.05보다 커서 "빠르게 움직였다"
     # 고 판단한다.
+    #
+    # [원복] 한때 0.08/3으로 올렸었는데, 이 값은 judge_pitches_from_csv.py의
+    # had_swing()에서 detect_swing_pose.py의 오프라인 판정과 OR로 묶여
+    # "둘 중 하나만 스윙으로 잡아도 인정"하는 안전판 역할을 한다. 여기까지
+    # 같이 올리면 실제로 배트에 맞은 스윙마저 두 판정 모두에서 놓쳐서
+    # (스윙 없음 판정 -> 접촉 검사 자체를 안 함 -> 단순 존 이탈로 BALL 오판)
+    # 하는 경우가 생겨서(baseball10/11에서 실제 관찰됨) 원래 값으로 되돌렸다.
+    # 준비 동작 오탐 방지는 detect_swing_pose.py 쪽(adaptive-k 등)에서 처리한다.
     swing_speed_ratio_threshold: float = 0.05
 
     # [신규] "빠르게 움직인다"는 판정이 이 프레임 수만큼 연속으로 나와야
@@ -235,7 +243,7 @@ class StrikeZoneEstimator:
         bat_length_ratio(기본 0.5)배 만큼 손목에서 더 나간 지점을
         배트 끝으로 본다.
         """
-        if height_ref is None or height_ref <= 0:
+        if height_ref is None or height_ref <= 0 or wrist is None or elbow is None:
             return None
         dx = wrist[0] - elbow[0]
         dy = wrist[1] - elbow[1]
@@ -311,9 +319,28 @@ class StrikeZoneEstimator:
         # 팔이 어깨나 몸통을 가려서 required_ok가 실패하는 경우가 많은데,
         # 그런 프레임에서도 손목 추적과 스윙 감지는 끊기지 않아야 하기
         # 때문이다.
-        self.last_wrist_px = (x_px(wrist_idx), y_px(wrist_idx))
-        self.last_elbow_px = (x_px(elbow_idx), y_px(elbow_idx))
-        is_swinging_now = self._update_swing_state(self.last_wrist_px)
+        #
+        # [수정] 손목/팔꿈치 랜드마크 자체의 visibility는 그동안 전혀 검사하지
+        # 않고 좌표를 그대로 썼다. MediaPipe는 손목이 몸에 가려지거나(스윙 중
+        # 흔함) 프레임을 살짝 벗어나도 낮은 visibility로 추정(외삽)된 좌표를
+        # 계속 내놓는데, 이걸 그대로 쓰면 (a) 화면에 그려지는 손목 점이 엉뚱한
+        # 곳에 찍히고, (b) 그 좌표로 연장 계산하는 배트 끝(last_bat_tip_px)도
+        # 같이 어긋나서 strike_ball_judge.py의 접촉(HIT) 판정이 실제로 맞았는데도
+        # 놓치는 원인이 된다. 이제 visibility가 낮으면 이번 프레임은 마지막으로
+        # 신뢰할 수 있었던 위치를 그대로 유지하고, 스윙 속도 갱신도 건너뛴다
+        # (신뢰 못 할 좌표로 가짜 이동거리를 만들지 않기 위함).
+        wrist_conf_ok = lm[wrist_idx].visibility >= min_visibility
+        elbow_conf_ok = lm[elbow_idx].visibility >= min_visibility
+
+        if wrist_conf_ok:
+            self.last_wrist_px = (x_px(wrist_idx), y_px(wrist_idx))
+        if elbow_conf_ok:
+            self.last_elbow_px = (x_px(elbow_idx), y_px(elbow_idx))
+
+        if wrist_conf_ok:
+            is_swinging_now = self._update_swing_state(self.last_wrist_px)
+        else:
+            is_swinging_now = self._is_swinging
         # 아직 이번 프레임의 height_px를 못 구했으므로, 일단 마지막으로
         # 알던 키(last_height_px)로 배트 끝을 근사해둔다. required_ok가
         # 통과하면 아래에서 새 height_px로 다시 정확하게 갱신한다.
